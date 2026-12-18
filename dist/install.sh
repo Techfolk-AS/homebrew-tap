@@ -9,6 +9,7 @@
 # Prerequisites: macOS, Google Cloud CLI signed in as your techfolk.no
 # account, Node.js 22.19+, Docker Desktop or Colima for the first launch.
 set -eu
+umask 077
 
 bucket=techfolk-techbox-dist
 app_root="$HOME/.local/share/techbox"
@@ -16,6 +17,12 @@ app_dir="$app_root/app"
 link="$HOME/.local/bin/techbox"
 raw_base="https://raw.githubusercontent.com/Techfolk-AS/homebrew-tap/main"
 
+manifest_path=dist/latest.json
+if [ "${1:-}" = --rollback ]; then
+  [ "$#" = 2 ] && printf '%s' "$2" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || exit 1
+  manifest_path="dist/releases/$2.json"
+  shift 2
+fi
 flag=''
 if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != --vertex ] && [ "$1" != --managed ]; }; then
   echo "Usage: install.sh [--vertex|--managed]" >&2
@@ -37,7 +44,7 @@ fi
 
 # The company bucket only serves techfolk.no Google accounts. A billing
 # project keeps gcloud from probing for one on first use.
-manifest="$(CLOUDSDK_CORE_PROJECT=techfolk-techbox gcloud storage cat "gs://$bucket/dist/latest.json" 2>/dev/null)" \
+manifest="$(CLOUDSDK_CORE_PROJECT=techfolk-techbox gcloud storage cat "gs://$bucket/$manifest_path" 2>/dev/null)" \
   || { echo 'Could not read the Techbox release manifest.' >&2
        echo 'Sign in with: gcloud auth login' >&2
        exit 1; }
@@ -86,24 +93,33 @@ if [ -e "$link" ] || [ -L "$link" ]; then
   esac
 fi
 
-# Close any open Techbox sessions before replacing the installed release.
-mkdir -p "$app_root"
-rm -rf "$app_dir"
-mkdir -p "$app_dir"
-cp -R "$work/." "$app_dir/"
-
-# Make the chosen company profile the default. Onboarding verifies your
-# access before anything is recorded, so a failed check changes nothing.
-onboarding_flag=${flag:-'--openrouter'}
-. "$app_dir/scripts/host-node.sh"
-if ! "$host_node" "$app_dir/scripts/install-managed.mjs" "$onboarding_flag"; then
-  echo "Installation stopped before switching your default profile. Rerun after fixing the error above." >&2
+# Stage on the same filesystem. A failed copy, checksum or enrollment
+# leaves the running application untouched. Preserve the old tree on success.
+mkdir -p "$app_root" "$HOME/.local/bin"
+stage="$(mktemp -d "$app_root/previous.XXXXXXXX")"
+tar -xzf "$work/$tarball" -C "$stage"
+. "$stage/scripts/host-node.sh"
+if ! "$host_node" "$stage/scripts/install-managed.mjs" "${flag:---openrouter}"; then
+  rm -rf "$stage"
+  echo "Onboarding failed. The previous application is unchanged." >&2
   exit 1
 fi
-
-mkdir -p "$HOME/.local/bin"
-ln -sfn "$app_dir/bin/techbox" "$link"
-
+/usr/bin/python3 - "$stage" "$app_dir" "$link" <<'PYTHON'
+import ctypes, os, sys
+stage, app, link = sys.argv[1:]
+if os.path.lexists(app):
+    if os.path.islink(app) or not os.path.isdir(app):
+        raise SystemExit('Unsafe Techbox installation directory.')
+    # Darwin RENAME_SWAP exchanges two non-empty directories atomically.
+    if ctypes.CDLL(None, use_errno=True).renamex_np(os.fsencode(stage), os.fsencode(app), 2):
+        raise OSError(ctypes.get_errno(), 'Cannot activate Techbox')
+    print('Previous installation saved in', stage)
+else:
+    os.rename(stage, app)
+for suffix in ('', '-t3'):
+    target = app + '/bin/techbox' + suffix
+    if os.path.isfile(target) and not os.path.lexists(link + suffix):
+        os.symlink(target, link + suffix)
+PYTHON
 echo "Installed Techbox $version in $app_dir"
-echo "Linked $link. Add ~/.local/bin to PATH if needed."
-echo 'Run techbox inside a project checkout. Use /mcp to sign in to integrations.'
+echo 'Add ~/.local/bin to PATH. Restart existing sessions to use the new version.'
