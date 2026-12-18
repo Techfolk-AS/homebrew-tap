@@ -97,7 +97,7 @@ fi
 # leaves the running application untouched. Preserve the old tree on success.
 mkdir -p "$app_root" "$HOME/.local/bin"
 stage="$(mktemp -d "$app_root/previous.XXXXXXXX")"
-tar -xzf "$work/$tarball" -C "$stage"
+(umask 022; tar -xzf "$work/$tarball" -C "$stage")
 . "$stage/scripts/host-node.sh"
 if ! "$host_node" "$stage/scripts/install-managed.mjs" "${flag:---openrouter}"; then
   rm -rf "$stage"
